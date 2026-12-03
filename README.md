@@ -1,24 +1,16 @@
-# BilimJang — 1v1 Ta'limiy Bellashuv
+# BilimJang
 
-Real vaqtdagi 1v1 ta'limiy bellashuv o'yini (Vite + React + Express + Socket.IO + Gemini AI).
+Real vaqtdagi 1v1 ta'limiy bellashuv o'yini (React + Vite + Express + Socket.IO).
 
-## Lokal ishga tushirish
+## Ishga tushirish
 
-1. Kutubxonalarni o'rnating:
-   ```bash
-   npm install
-   ```
-2. `.env.example` dan nusxa olib `.env` fayl yarating va `GEMINI_API_KEY` ni kiriting.
-3. Loyihani ishga tushiring:
-   ```bash
-   npm run dev
-   ```
+1. `npm install`
+2. (ixtiyoriy) `.env.example` ni `.env` ga nusxalab, `GEMINI_API_KEY` ni yozing
+3. `npm run dev` va brauzerda http://localhost:3000 oching
 
-## Render.com ga joylash (Deploy)
+## Productionga
 
-1. Loyihani GitHub repozitoriyga yuklang.
-2. Render Dashboard'da **New + -> Web Service** ni tanlang.
-3. Sozlamalar:
-   - **Build Command:** `npm install && npm run build`
-   - **Start Command:** `npm start`
-   - **Environment Variables:** `GEMINI_API_KEY` (va ixtiyoriy `NODE_ENV=production`)
+```
+npm run build
+npm start
+```

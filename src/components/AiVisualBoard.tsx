@@ -8,18 +8,27 @@ interface AiVisualBoardProps {
   replayLabel: string;
 }
 
+function safeStr(val: unknown, fallback = ''): string {
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return fallback;
+}
+
 export function AiVisualBoard({ diagram, replayLabel }: AiVisualBoardProps) {
   const [drawKey, setDrawKey] = useState(0);
 
-  const nodes = Array.isArray(diagram.nodes) ? diagram.nodes.slice(0, 4) : [];
+  const nodes = Array.isArray(diagram?.nodes)
+    ? diagram.nodes.filter((n) => n && typeof n === 'object').slice(0, 4)
+    : [];
   const hasBars =
-    diagram.type === 'comparison_bars' &&
-    typeof diagram.wrongValue === 'number' &&
-    typeof diagram.correctValue === 'number';
+    diagram?.type === 'comparison_bars' &&
+    Number.isFinite(Number(diagram?.wrongValue)) &&
+    Number.isFinite(Number(diagram?.correctValue));
 
   const maxBar = hasBars
-    ? Math.max(1, Math.abs(diagram.wrongValue || 0), Math.abs(diagram.correctValue || 0))
+    ? Math.max(1, Math.abs(Number(diagram.wrongValue) || 0), Math.abs(Number(diagram.correctValue) || 0))
     : 100;
+  const title = safeStr(diagram?.title, 'AI Doska');
 
   return (
     <div className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 overflow-hidden">
@@ -28,7 +37,7 @@ export function AiVisualBoard({ diagram, replayLabel }: AiVisualBoardProps) {
         <div className="flex items-center gap-2 min-w-0">
           <PenTool className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0" />
           <span className="font-display text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
-            {diagram.title}
+            {title}
           </span>
         </div>
 

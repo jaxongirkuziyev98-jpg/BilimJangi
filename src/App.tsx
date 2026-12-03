@@ -1,3 +1,4 @@
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingBackground } from './components/FloatingBackground';
 import { InviteModal } from './components/InviteModal';
 import { TopBar } from './components/TopBar';
@@ -25,16 +26,18 @@ export default function App() {
       <InviteModal />
 
       <div className="flex-1 min-w-0">
-        {screen === 'login' && <LoginPage />}
-        {screen === 'welcome' && <WelcomePage />}
-        {screen === 'dashboard' && <ProfileDashboardPage />}
-        {screen === 'leaderboard' && <LeaderboardPage />}
-        {screen === 'profile' && <ProfileSubjectPage />}
-        {screen === 'create_room' && <CreateRoomPage />}
-        {screen === 'join_room' && <JoinRoomPage />}
-        {screen === 'lobby' && <LobbyPage />}
-        {screen === 'game' && <GamePage />}
-        {screen === 'results' && <ResultsPage />}
+        <ErrorBoundary resetKey={screen}>
+          {screen === 'login' && <LoginPage />}
+          {screen === 'welcome' && <WelcomePage />}
+          {screen === 'dashboard' && <ProfileDashboardPage />}
+          {screen === 'leaderboard' && <LeaderboardPage />}
+          {screen === 'profile' && <ProfileSubjectPage />}
+          {screen === 'create_room' && <CreateRoomPage />}
+          {screen === 'join_room' && <JoinRoomPage />}
+          {screen === 'lobby' && <LobbyPage />}
+          {screen === 'game' && <GamePage />}
+          {screen === 'results' && <ResultsPage />}
+        </ErrorBoundary>
       </div>
     </div>
   );

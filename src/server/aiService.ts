@@ -1,20 +1,58 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { Request, Response } from 'express';
 import { Language } from '../shared/types';
 
-const TEXT_MODEL_CHAIN = ['gemini-2.5-flash', 'gemini-2.0-flash'] as const;
+const TEXT_MODEL_CHAIN = [
+  ...(process.env.GEMINI_MODEL?.trim() ? [process.env.GEMINI_MODEL.trim()] : []),
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash',
+] as const;
+
+const TTS_MODEL_CHAIN = [
+  'gemini-3.8-flash-lite-tts',
+  'gemini-2.5-flash-preview-tts',
+] as const;
+
+function resolveGeminiApiKey(): string | null {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+    process.env.API_KEY,
+  ];
+  for (const raw of candidates) {
+    const trimmed = raw?.trim().replace(/^["']|["']$/g, '').trim();
+    if (trimmed && trimmed !== 'MY_GEMINI_API_KEY') {
+      return trimmed;
+    }
+  }
+  return null;
+}
 
 function getAiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) {
     return null;
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
       apiVersion: 'v1beta',
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
     },
   });
+}
+
+function getUnavailableServiceMessage(lang: Language): string {
+  if (lang === 'ru') {
+    return 'Сервис AI-наставника временно недоступен на сервере. Пожалуйста, попробуйте чуть позже.';
+  }
+  if (lang === 'en') {
+    return 'AI tutor service is temporarily unavailable on the server. Please try again shortly.';
+  }
+  return "AI ustoz xizmati hozircha serverda vaqtincha mavjud emas. Iltimos, birozdan so'ng qayta urinib ko'ring.";
 }
 
 function getLangInstruction(lang: Language): string {
@@ -25,6 +63,27 @@ function getLangInstruction(lang: Language): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function safeStr(val: unknown, fallback = ''): string {
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return fallback;
+}
+
+function safeParseJsonObject(raw: string | undefined): Record<string, unknown> {
+  const text = (raw || '').trim();
+  if (!text) return {};
+  const stripped = text
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    const parsed = JSON.parse(stripped);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 function extractRawErrorDetails(err: unknown): { code?: number; message: string } {
@@ -68,8 +127,35 @@ function isTransientOverload(err: unknown): boolean {
   );
 }
 
+function isModelNotFoundError(err: unknown): boolean {
+  const { code, message } = extractRawErrorDetails(err);
+  if (code === 404) return true;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('404') ||
+    lower.includes('not_found') ||
+    lower.includes('not found') ||
+    lower.includes('is not supported for generatecontent')
+  );
+}
+
 function formatCleanAiError(err: unknown, lang: Language): { statusCode: number; message: string } {
   const { code, message } = extractRawErrorDetails(err);
+  const lower = message.toLowerCase();
+  if (
+    code === 400 ||
+    code === 403 ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('permission_denied')
+  ) {
+    console.warn('Gemini API key rejected on server:', code, message);
+    const statusCode = code === 403 ? 403 : 400;
+    return {
+      statusCode,
+      message: getUnavailableServiceMessage(lang),
+    };
+  }
   if (isTransientOverload(err)) {
     const statusCode = code === 429 ? 429 : 503;
     if (lang === 'ru') {
@@ -102,17 +188,29 @@ async function generateWithFallback(
   let lastError: unknown;
   for (let mIdx = 0; mIdx < TEXT_MODEL_CHAIN.length; mIdx++) {
     const model = TEXT_MODEL_CHAIN[mIdx];
-    const maxAttempts = 2;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        return await ai.models.generateContent(buildRequest(model));
-      } catch (err) {
-        lastError = err;
-        if (!isTransientOverload(err)) {
-          throw err;
-        }
-        const delayMs = attempt === 1 ? 450 : 950;
-        await sleep(delayMs);
+    try {
+      const reqParams = buildRequest(model);
+      if (
+        (model.startsWith('gemini-4') || model.startsWith('gemini-3')) &&
+        reqParams.config &&
+        !reqParams.config.thinkingConfig
+      ) {
+        reqParams.config = {
+          ...reqParams.config,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        };
+      }
+      return await ai.models.generateContent(reqParams);
+    } catch (err) {
+      lastError = err;
+      if (isModelNotFoundError(err)) {
+        continue;
+      }
+      if (!isTransientOverload(err)) {
+        throw err;
+      }
+      if (mIdx < TEXT_MODEL_CHAIN.length - 1) {
+        await sleep(350);
       }
     }
   }
@@ -139,8 +237,9 @@ export async function handleExplainMistakes(req: Request, res: Response): Promis
   const lang: Language = body.language === 'ru' || body.language === 'en' ? body.language : 'uz';
 
   if (!ai) {
+    console.warn('AI explain-mistakes skipped: server Gemini key is not configured.');
     res.status(503).json({
-      error: 'GEMINI_API_KEY is not configured on the server.',
+      error: getUnavailableServiceMessage(lang),
     });
     return;
   }
@@ -278,8 +377,9 @@ export async function handleAiSpeak(req: Request, res: Response): Promise<void> 
   const lang = body.language === 'ru' || body.language === 'en' ? body.language : 'uz';
 
   if (!ai) {
+    console.warn('AI speak skipped: server Gemini key is not configured.');
     res.status(503).json({
-      error: 'GEMINI_API_KEY is not configured on the server.',
+      error: getUnavailableServiceMessage(lang),
     });
     return;
   }
@@ -298,9 +398,9 @@ export async function handleAiSpeak(req: Request, res: Response): Promise<void> 
           ? `Read aloud in a warm, clear tutor voice: ${text}`
           : `Samimiy va tushunarli ustoz ovozi bilan o'qib ber: ${text}`;
 
-    const runTts = async (withVoiceConfig: boolean) => {
+    const runTts = async (model: string, withVoiceConfig: boolean) => {
       return ai.models.generateContent({
-        model: 'gemini-2.5-flash-preview-tts',
+        model,
         contents: [
           {
             role: 'user',
@@ -323,22 +423,35 @@ export async function handleAiSpeak(req: Request, res: Response): Promise<void> 
     };
 
     let response;
-    try {
-      response = await runTts(true);
-    } catch (firstErr) {
-      const msg = firstErr instanceof Error ? firstErr.message : '';
-      if (msg.includes('speechConfig') || msg.includes('generation_config')) {
-        response = await runTts(false);
-      } else if (isTransientOverload(firstErr)) {
-        await sleep(600);
-        response = await runTts(true);
-      } else {
+    let lastTtsErr: unknown;
+    for (const ttsModel of TTS_MODEL_CHAIN) {
+      try {
+        response = await runTts(ttsModel, true);
+        break;
+      } catch (firstErr) {
+        lastTtsErr = firstErr;
+        const msg = firstErr instanceof Error ? firstErr.message : '';
+        if (msg.includes('speechConfig') || msg.includes('generation_config')) {
+          response = await runTts(ttsModel, false);
+          break;
+        }
+        if (isModelNotFoundError(firstErr)) {
+          continue;
+        }
+        if (isTransientOverload(firstErr)) {
+          await sleep(600);
+          response = await runTts(ttsModel, true);
+          break;
+        }
         throw firstErr;
       }
     }
+    if (!response) {
+      throw lastTtsErr || new Error('TTS service unavailable');
+    }
 
-    const audioBase64 =
-      response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    const inlineAudio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+    const audioBase64 = inlineAudio?.data;
 
     if (!audioBase64) {
       res.status(502).json({ error: 'TTS model returned empty audio data.' });
@@ -346,7 +459,7 @@ export async function handleAiSpeak(req: Request, res: Response): Promise<void> 
     }
 
     res.json({
-      mimeType: 'audio/wav',
+      mimeType: inlineAudio?.mimeType || 'audio/wav',
       audioBase64,
     });
   } catch (err) {
@@ -368,8 +481,9 @@ export async function handleAiChat(req: Request, res: Response): Promise<void> {
   const lang: Language = body.language === 'ru' || body.language === 'en' ? body.language : 'uz';
 
   if (!ai) {
+    console.warn('AI chat skipped: server Gemini key is not configured.');
     res.status(503).json({
-      error: 'GEMINI_API_KEY is not configured on the server.',
+      error: getUnavailableServiceMessage(lang),
     });
     return;
   }
@@ -456,3 +570,168 @@ Return JSON with:
     res.status(cleaned.statusCode).json({ error: cleaned.message });
   }
 }
+
+export async function handleExplainQuestion(req: Request, res: Response): Promise<void> {
+  const ai = getAiClient();
+  const body = (req.body ?? {}) as {
+    playerName?: string;
+    subjectName?: string;
+    language?: Language;
+    question?: string;
+    yourAnswer?: string;
+    correctAnswer?: string;
+  };
+  const lang: Language = body.language === 'ru' || body.language === 'en' ? body.language : 'uz';
+
+  if (!ai) {
+    console.warn('AI explain-question skipped: server Gemini key is not configured.');
+    res.status(503).json({
+      error: getUnavailableServiceMessage(lang),
+    });
+    return;
+  }
+
+  try {
+    const langName = getLangInstruction(lang);
+    const playerName = String(body.playerName || 'Student').slice(0, 40);
+    const subjectName = String(body.subjectName || 'General').slice(0, 40);
+    const question = String(body.question || '').trim().slice(0, 350);
+    const yourAnswer = String(body.yourAnswer || '—').trim().slice(0, 120);
+    const correctAnswer = String(body.correctAnswer || '').trim().slice(0, 120);
+
+    if (!question) {
+      res.status(400).json({ error: 'Question is required.' });
+      return;
+    }
+
+    const prompt = `You are a warm, visual interactive tutor for "${playerName}" in "${subjectName}".
+Reply ONLY in ${langName}.
+The student answered this question WRONG:
+- Question: "${question}"
+- Student chose: "${yourAnswer}"
+- Correct answer: "${correctAnswer}"
+
+Design a step-by-step dark chalkboard visual lesson (3 to 4 progressive steps) on a 640x340 coordinate board (keep all "strokes" inside the LEFT drawing area x in [100..340] and y in [80..290]; reserve y < 65 for "boardHeading", and reserve the RIGHT side x >= 365 for "boardNote").
+Draw clear illustrative vector strokes on the LEFT (x: 100..340) and put each step's concise note/formula in "boardNote" (<= 26 chars).
+For math, draw visual blocks/number steps/bars/lines; for biology/chemistry/physics/geography/etc., draw simple recognizable chalk sketches (e.g., plant/sun, beaker/bubbles, circuit/arrows, triangle/angles, globe/equator) using:
+- kind="line": x1,y1 to x2,y2
+- kind="arrow": x1,y1 to x2,y2
+- kind="circle": center x1,y1, radius r
+- kind="rect": top-left x1,y1, width x2, height y2
+- kind="curve": quadratic bezier from x1,y1 via control cx,cy to x2,y2
+- kind="label": short chalk label in "text" at x1,y1 (inside x: 100..310)
+Always set vibrant chalk hex "color" on every stroke: "#38BDF8" (cyan), "#22C55E" (green), "#FACC15" (yellow), "#F97316" (orange), "#A78BFA" (violet), "#F43F5E" (coral).
+
+Return JSON with:
+- "boardHeading": Short 2-4 word chalkboard title (e.g. "9 × 8 ni hisoblash" or "Fotosintez jarayoni")
+- "explanation": Clear 2-4 sentence written explanation of why "${yourAnswer}" was wrong and how to get "${correctAnswer}".
+- "ruleTip": 1 crisp memorable formula or rule.
+- "spokenScript": Natural connected 3-4 sentence voice script combining all steps smoothly without emojis or markdown.
+- "steps": Array of 3 to 4 steps, each with:
+  * "boardNote": Very short note written on board (optional, <= 28 chars)
+  * "spokenLine": 1-2 clear subtitle sentences spoken during this step (<= 160 chars)
+  * "strokes": 2 to 5 ChalkboardStroke objects drawn during this step.`;
+
+    const response = await generateWithFallback(ai, (model) => ({
+      model,
+      contents: prompt,
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            boardHeading: { type: Type.STRING },
+            explanation: { type: Type.STRING },
+            ruleTip: { type: Type.STRING },
+            spokenScript: { type: Type.STRING },
+            steps: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  boardNote: { type: Type.STRING },
+                  spokenLine: { type: Type.STRING },
+                  strokes: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        kind: { type: Type.STRING },
+                        color: { type: Type.STRING },
+                        x1: { type: Type.NUMBER },
+                        y1: { type: Type.NUMBER },
+                        x2: { type: Type.NUMBER },
+                        y2: { type: Type.NUMBER },
+                        r: { type: Type.NUMBER },
+                        cx: { type: Type.NUMBER },
+                        cy: { type: Type.NUMBER },
+                        text: { type: Type.STRING },
+                      },
+                      required: ['kind', 'x1', 'y1'],
+                    },
+                  },
+                },
+                required: ['spokenLine', 'strokes'],
+              },
+            },
+          },
+          required: ['boardHeading', 'explanation', 'ruleTip', 'spokenScript', 'steps'],
+        },
+      },
+    }));
+
+    const parsed = safeParseJsonObject(response.text);
+    const validKinds = new Set(['line', 'circle', 'rect', 'arrow', 'curve', 'label']);
+    const rawSteps = Array.isArray(parsed.steps) ? parsed.steps : [];
+    const normalizedSteps = rawSteps
+      .map((stepRaw) => {
+        if (!stepRaw || typeof stepRaw !== 'object') return null;
+        const stepObj = stepRaw as Record<string, unknown>;
+        const rawStrokes = Array.isArray(stepObj.strokes) ? stepObj.strokes : [];
+        const strokes = rawStrokes
+          .map((stRaw) => {
+            if (!stRaw || typeof stRaw !== 'object') return null;
+            const st = stRaw as Record<string, unknown>;
+            const kind = safeStr(st.kind, 'line').toLowerCase();
+            const x1 = Number(st.x1);
+            const y1 = Number(st.y1);
+            return {
+              kind: validKinds.has(kind) ? kind : 'line',
+              color: safeStr(st.color) || '#38BDF8',
+              x1: Number.isFinite(x1) ? x1 : 140,
+              y1: Number.isFinite(y1) ? y1 : 150,
+              ...(Number.isFinite(Number(st.x2)) ? { x2: Number(st.x2) } : {}),
+              ...(Number.isFinite(Number(st.y2)) ? { y2: Number(st.y2) } : {}),
+              ...(Number.isFinite(Number(st.r)) ? { r: Number(st.r) } : {}),
+              ...(Number.isFinite(Number(st.cx)) ? { cx: Number(st.cx) } : {}),
+              ...(Number.isFinite(Number(st.cy)) ? { cy: Number(st.cy) } : {}),
+              ...(st.text !== undefined ? { text: safeStr(st.text) } : {}),
+            };
+          })
+          .filter(Boolean);
+
+        return {
+          boardNote: safeStr(stepObj.boardNote).trim() || undefined,
+          spokenLine: safeStr(stepObj.spokenLine) || safeStr(parsed.explanation),
+          strokes,
+        };
+      })
+      .filter(Boolean);
+
+    res.json({
+      question,
+      yourAnswer,
+      correctAnswer,
+      boardHeading: safeStr(parsed.boardHeading, subjectName) || subjectName,
+      explanation: safeStr(parsed.explanation),
+      ruleTip: safeStr(parsed.ruleTip),
+      spokenScript: safeStr(parsed.spokenScript) || safeStr(parsed.explanation),
+      steps: normalizedSteps,
+    });
+  } catch (err) {
+    console.error('AI explain-question failed:', err);
+    const cleaned = formatCleanAiError(err, lang);
+    res.status(cleaned.statusCode).json({ error: cleaned.message });
+  }
+}
+

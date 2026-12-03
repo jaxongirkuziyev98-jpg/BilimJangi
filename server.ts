@@ -3,10 +3,15 @@ import express from 'express';
 import http from 'http';
 import path from 'path';
 import { Server } from 'socket.io';
-import { handleAiChat, handleAiSpeak, handleExplainMistakes } from './src/server/aiService';
+import {
+  handleAiChat,
+  handleAiSpeak,
+  handleExplainMistakes,
+  handleExplainQuestion,
+} from './src/server/aiService';
 import { attachGameServer } from './src/server/gameServer';
 
-dotenv.config();
+dotenv.config({ path: ['.env.local', '.env'] });
 
 async function bootstrap(): Promise<void> {
   const app = express();
@@ -31,10 +36,12 @@ async function bootstrap(): Promise<void> {
   });
 
   app.post('/api/ai/explain-mistakes', handleExplainMistakes);
+  app.post('/api/ai/explain-question', handleExplainQuestion);
   app.post('/api/ai/speak', handleAiSpeak);
   app.post('/api/ai/chat', handleAiChat);
 
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd =
+    process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');

@@ -3,24 +3,24 @@ import {
   ArrowUp,
   CheckCircle2,
   Loader2,
-  Pause,
-  PenTool,
-  Play,
   RefreshCw,
+  Sparkles,
   Volume2,
   XCircle,
 } from 'lucide-react';
-import { FormEvent, useEffect, useRef, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { TRANSLATIONS } from '../i18n/translations';
 import {
   AiDiagramSpec,
-  AiExplainResponse,
+  AiQuestionLessonResponse,
   AnswerAttempt,
   Language,
   SubjectId,
 } from '../shared/types';
 import { soundEngine } from '../sounds/soundEngine';
+import { AiChalkboardCanvas } from './AiChalkboardCanvas';
 import { AiVisualBoard } from './AiVisualBoard';
+import { ErrorBoundary } from './ErrorBoundary';
 
 interface AiMistakeTutorProps {
   playerName: string;
@@ -39,28 +39,40 @@ interface ChatMessage {
   diagram?: AiDiagramSpec;
 }
 
-const WAVE_BARS = [
-  14, 22, 34, 18, 28, 36, 20, 14, 26, 32, 18, 28, 20, 12, 24, 34, 22, 16, 28, 36, 22, 16, 12, 20,
-  28, 18, 14, 24, 30, 18, 12, 18,
-];
-
-function formatAudioSeconds(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${m}:${String(rem).padStart(2, '0')}`;
+function safeText(val: unknown, fallback = ''): string {
+  if (typeof val === 'string') return val;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  return fallback;
 }
 
 function resolveAttemptText(attempt: AnswerAttempt, lang: Language) {
-  const loc = attempt.localized?.[lang];
-  const question = loc?.text ?? attempt.text;
+  const loc = attempt?.localized?.[lang];
+  const question = safeText(loc?.text ?? attempt?.text, '—');
   const yourAnswer =
-    attempt.chosenIndex >= 0 && loc?.options?.[attempt.chosenIndex]
-      ? loc.options[attempt.chosenIndex]
-      : attempt.chosenText;
-  const correctAnswer =
-    loc?.options?.[attempt.correctIndex] ?? attempt.correctText;
-  return { question, yourAnswer, correctAnswer, correct: attempt.correct };
+    attempt?.chosenIndex >= 0 && loc?.options?.[attempt.chosenIndex]
+      ? safeText(loc.options[attempt.chosenIndex], '—')
+      : safeText(attempt?.chosenText, '—');
+  const correctAnswer = safeText(
+    loc?.options?.[attempt?.correctIndex] ?? attempt?.correctText,
+    '—'
+  );
+  return {
+    questionId: safeText(attempt?.questionId, 'q'),
+    question,
+    yourAnswer,
+    correctAnswer,
+    correct: Boolean(attempt?.correct),
+  };
+}
+
+async function readJsonSafe<T>(res: Response): Promise<T | null> {
+  const raw = await res.text();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
 }
 
 export function AiMistakeTutor({
@@ -72,19 +84,26 @@ export function AiMistakeTutor({
   attempts,
 }: AiMistakeTutorProps) {
   const t = TRANSLATIONS[language];
-  const subjectName = t.subjects[subject].name;
+  const subjectName = t.subjects[subject]?.name ?? subject;
 
-  const [loading, setLoading] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [analysis, setAnalysis] = useState<AiExplainResponse | null>(null);
-  const [activeMistakeIdx, setActiveMistakeIdx] = useState(0);
+  const wrongAttempts = useMemo(
+    () =>
+      (Array.isArray(attempts) ? attempts : [])
+        .filter((a) => a && !a.correct)
+        .map((a) => resolveAttemptText(a, language)),
+    [attempts, language]
+  );
 
-  // Audio playback state (matching reference waveform bar in image_b7f3f804.png)
+  const [selectedWrongIdx, setSelectedWrongIdx] = useState<number | null>(null);
+  const [lessonLoading, setLessonLoading] = useState(false);
+  const [lessonError, setLessonError] = useState<string | null>(null);
+  const [activeLesson, setActiveLesson] = useState<AiQuestionLessonResponse | null>(null);
+  const lessonCacheRef = useRef<Map<string, AiQuestionLessonResponse>>(new Map());
+
+  // Audio playback state
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [audioLoadingId, setAudioLoadingId] = useState<string | null>(null);
   const [audioProgress, setAudioProgress] = useState(0);
-  const [audioDuration, setAudioDuration] = useState(11);
-  const [audioCurrentTime, setAudioCurrentTime] = useState(0);
   const [audioError, setAudioError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
@@ -102,7 +121,6 @@ export function AiMistakeTutor({
     }
     setSpeakingId(null);
     setAudioProgress(0);
-    setAudioCurrentTime(0);
   };
 
   useEffect(() => {
@@ -111,46 +129,21 @@ export function AiMistakeTutor({
     };
   }, []);
 
-  const fetchAnalysis = async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    stopAudio();
-
-    const localizedAttempts = attempts.map((a) => resolveAttemptText(a, language));
-
-    try {
-      const res = await fetch('/api/ai/explain-mistakes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          playerName,
-          subjectName,
-          language,
-          correctCount,
-          wrongCount,
-          attempts: localizedAttempts,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || 'AI service unavailable');
-      }
-      setAnalysis(data as AiExplainResponse);
-      setActiveMistakeIdx(0);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load AI explanation.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
+  // Reset active lesson if language or match attempts change
   useEffect(() => {
-    void fetchAnalysis();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playerName, subject, language, correctCount, wrongCount]);
+    setSelectedWrongIdx(null);
+    setActiveLesson(null);
+    setLessonError(null);
+    stopAudio();
+  }, [language, correctCount, wrongCount, subject]);
 
-  const handlePlayVoice = async (clipId: string, textToSpeak: string) => {
-    if (!textToSpeak.trim()) return;
+  const handlePlayVoice = async (
+    clipId: string,
+    textToSpeak: unknown,
+    silentOnAutoplayBlock = false
+  ) => {
+    const cleanSpeech = safeText(textToSpeak).trim();
+    if (!cleanSpeech) return;
     if (speakingId === clipId) {
       stopAudio();
       return;
@@ -166,9 +159,13 @@ export function AiMistakeTutor({
         const res = await fetch('/api/ai/speak', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: textToSpeak, language }),
+          body: JSON.stringify({ text: cleanSpeech, language }),
         });
-        const data = await res.json();
+        const data = await readJsonSafe<{
+          audioBase64?: string;
+          mimeType?: string;
+          error?: string;
+        }>(res);
         if (!res.ok || !data?.audioBase64) {
           throw new Error(data?.error || 'Speech generation failed');
         }
@@ -180,30 +177,100 @@ export function AiMistakeTutor({
       audioRef.current = audio;
       setSpeakingId(clipId);
 
-      audio.onloadedmetadata = () => {
-        if (Number.isFinite(audio.duration) && audio.duration > 0) {
-          setAudioDuration(Math.ceil(audio.duration));
-        }
-      };
-
       audio.ontimeupdate = () => {
         const dur = audio.duration || 1;
-        setAudioCurrentTime(audio.currentTime);
         setAudioProgress(Math.min(1, audio.currentTime / dur));
       };
 
       audio.onended = () => {
         setSpeakingId(null);
         setAudioProgress(0);
-        setAudioCurrentTime(0);
       };
 
-      await audio.play();
+      try {
+        await audio.play();
+      } catch (playErr) {
+        setSpeakingId(null);
+        if (!silentOnAutoplayBlock) {
+          throw playErr;
+        }
+      }
     } catch (err) {
       setSpeakingId(null);
       setAudioError(err instanceof Error ? err.message : 'Audio failed');
     } finally {
       setAudioLoadingId(null);
+    }
+  };
+
+  const handleSelectMistake = async (idx: number, forceRefresh = false) => {
+    const item = wrongAttempts[idx];
+    if (!item) return;
+
+    try {
+      soundEngine.click();
+    } catch {
+      // Ignore WebAudio failure
+    }
+    stopAudio();
+    setAudioError(null);
+    setSelectedWrongIdx(idx);
+    setLessonError(null);
+
+    const cacheKey = `${language}:${idx}:${item.question}`;
+    if (!forceRefresh) {
+      const cached = lessonCacheRef.current.get(cacheKey);
+      if (cached) {
+        setActiveLesson(cached);
+        setLessonLoading(false);
+        return;
+      }
+    }
+
+    setActiveLesson(null);
+    setLessonLoading(true);
+
+    try {
+      const res = await fetch('/api/ai/explain-question', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          playerName,
+          subjectName,
+          language,
+          question: item.question,
+          yourAnswer: item.yourAnswer,
+          correctAnswer: item.correctAnswer,
+        }),
+      });
+      const data = await readJsonSafe<AiQuestionLessonResponse & { error?: string }>(res);
+      if (!res.ok || !data || typeof data !== 'object') {
+        throw new Error(data?.error || 'AI service unavailable');
+      }
+      if (data.error && !data.explanation && !Array.isArray(data.steps)) {
+        throw new Error(data.error);
+      }
+
+      const normalizedLesson: AiQuestionLessonResponse = {
+        question: safeText(data.question, item.question),
+        yourAnswer: safeText(data.yourAnswer, item.yourAnswer),
+        correctAnswer: safeText(data.correctAnswer, item.correctAnswer),
+        boardHeading: safeText(data.boardHeading, subjectName),
+        explanation: safeText(data.explanation),
+        ruleTip: safeText(data.ruleTip),
+        spokenScript: safeText(data.spokenScript, safeText(data.explanation)),
+        steps: Array.isArray(data.steps) ? data.steps : [],
+      };
+
+      lessonCacheRef.current.set(cacheKey, normalizedLesson);
+      setActiveLesson(normalizedLesson);
+      if (normalizedLesson.spokenScript.trim()) {
+        void handlePlayVoice(`lesson_${language}_${idx}`, normalizedLesson.spokenScript, true);
+      }
+    } catch (err) {
+      setLessonError(err instanceof Error ? err.message : 'Failed to load AI explanation.');
+    } finally {
+      setLessonLoading(false);
     }
   };
 
@@ -230,7 +297,7 @@ export function AiMistakeTutor({
           message: trimmed,
           subjectName,
           language,
-          contextMistakes: (analysis?.mistakes ?? []).map((m) => ({
+          contextMistakes: wrongAttempts.slice(0, 5).map((m) => ({
             question: m.question,
             yourAnswer: m.yourAnswer,
             correctAnswer: m.correctAnswer,
@@ -238,8 +305,13 @@ export function AiMistakeTutor({
           history: chatMessages.map((m) => ({ role: m.role, text: m.text })),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const data = await readJsonSafe<{
+        reply: string;
+        spokenReply?: string;
+        diagram?: AiDiagramSpec;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data) {
         throw new Error(data?.error || 'AI chat failed');
       }
 
@@ -267,13 +339,13 @@ export function AiMistakeTutor({
     }
   };
 
-  const activeMistake = analysis?.mistakes[activeMistakeIdx];
+  const activeLessonClipId =
+    selectedWrongIdx !== null ? `lesson_${language}_${selectedWrongIdx}` : 'lesson_clip';
 
   return (
     <section className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-lg overflow-hidden">
-      {/* Top Friendly Robot Avatar & Header (matching reference image_b7f3f804.png) */}
+      {/* Top Friendly Robot Avatar & Header */}
       <div className="border-b border-slate-200/80 dark:border-slate-800 bg-gradient-to-b from-sky-50/90 to-white dark:from-slate-950 dark:to-slate-900 px-5 py-6 text-center">
-        {/* Glowing Friendly AI Bot Head */}
         <div className="mx-auto mb-3 flex h-16 w-16 items-center justify-center rounded-full bg-gradient-to-br from-sky-400 via-blue-600 to-indigo-600 p-1 shadow-lg shadow-blue-500/25">
           <div className="flex h-full w-full items-center justify-center rounded-full bg-slate-950">
             <svg viewBox="0 0 48 48" className="h-11 w-11" aria-hidden="true">
@@ -327,206 +399,146 @@ export function AiMistakeTutor({
         </div>
       </div>
 
-      {/* Main AI Body */}
+      {/* Main Body */}
       <div className="p-4 sm:p-6 space-y-5">
-        {loading && (
-          <div className="flex flex-col items-center justify-center py-10 text-center gap-3">
-            <Loader2 className="h-8 w-8 animate-spin text-blue-600" />
-            <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
-              {t.aiAnalyzing}
+        {wrongAttempts.length === 0 ? (
+          <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-5 text-center">
+            <p className="font-display text-lg font-extrabold text-emerald-800 dark:text-emerald-200">
+              {t.aiPerfectTitle}
+            </p>
+            <p className="mt-1 text-xs sm:text-sm text-emerald-700 dark:text-emerald-300">
+              {t.aiPerfectDesc}
             </p>
           </div>
-        )}
-
-        {!loading && errorMsg && (
-          <div className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start gap-2.5 text-sm text-red-800 dark:text-red-200">
-              <AlertCircle className="h-5 w-5 shrink-0 text-red-600 dark:text-red-400 mt-0.5" />
-              <span>{errorMsg}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void fetchAnalysis()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 cursor-pointer shrink-0"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>{t.aiRetryBtn}</span>
-            </button>
-          </div>
-        )}
-
-        {!loading && analysis && (
-          <>
-            {/* Written Summary + Voice Waveform Player (matching reference image_b7f3f804.png) */}
-            <div className="space-y-3">
-              <div className="text-sm sm:text-base text-slate-800 dark:text-slate-100 leading-relaxed space-y-1.5">
-                <p className="font-bold text-slate-900 dark:text-white">{analysis.greeting}</p>
-                <p className="text-slate-600 dark:text-slate-300">{analysis.overallSummary}</p>
-              </div>
-
-              {/* Waveform Voice Bar (Gapirib tushuntirish) */}
-              {analysis.spokenScript && (
-                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => handlePlayVoice('summary', analysis.spokenScript)}
-                    disabled={audioLoadingId === 'summary'}
-                    aria-label={speakingId === 'summary' ? t.aiPauseVoice : t.aiPlayVoice}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-blue-600 text-white shadow-sm hover:bg-blue-700 disabled:opacity-60 cursor-pointer"
-                  >
-                    {audioLoadingId === 'summary' ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : speakingId === 'summary' ? (
-                      <Pause className="h-4 w-4" />
-                    ) : (
-                      <Play className="h-4 w-4 ml-0.5" />
-                    )}
-                  </button>
-
-                  {/* Waveform Bars */}
-                  <div className="flex-1 flex items-center gap-[3px] h-9 overflow-hidden">
-                    {WAVE_BARS.map((h, i) => {
-                      const barRatio = i / WAVE_BARS.length;
-                      const isActive =
-                        speakingId === 'summary' && barRatio <= Math.max(0.06, audioProgress);
-                      return (
-                        <span
-                          key={i}
-                          style={{ height: `${h}px` }}
-                          className={`flex-1 rounded-full transition-colors ${
-                            isActive
-                              ? 'bg-blue-600 dark:bg-blue-400'
-                              : 'bg-sky-300/70 dark:bg-slate-700'
-                          }`}
-                        />
-                      );
-                    })}
-                  </div>
-
-                  <span className="font-mono text-xs font-bold tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
-                    {speakingId === 'summary'
-                      ? formatAudioSeconds(audioCurrentTime)
-                      : formatAudioSeconds(audioDuration)}
-                  </span>
-                </div>
-              )}
-
-              {audioError && (
-                <p className="text-xs font-medium text-red-600 dark:text-red-400">
-                  {audioError}
-                </p>
-              )}
-            </div>
-
-            {/* Zero Mistakes Celebration OR Mistake-by-Mistake Interactive Breakdown */}
-            {analysis.mistakes.length === 0 ? (
-              <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 p-5 text-center">
-                <p className="font-display text-lg font-extrabold text-emerald-800 dark:text-emerald-200">
-                  {t.aiPerfectTitle}
-                </p>
-                <p className="mt-1 text-xs sm:text-sm text-emerald-700 dark:text-emerald-300">
-                  {t.aiPerfectDesc}
+        ) : (
+          <div className="space-y-4">
+            {/* Clickable Wrong Numbers / Questions Grid (Always visible immediately!) */}
+            <div>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-3">
+                <h3 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                  {t.aiWrongListTitle} ({wrongAttempts.length})
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {t.aiWrongListHint}
                 </p>
               </div>
-            ) : (
-              <div className="space-y-4">
-                {/* Mistake Selector Tabs */}
-                {analysis.mistakes.length > 1 && (
-                  <div className="flex flex-wrap items-center gap-2">
-                    {analysis.mistakes.map((_, idx) => (
-                      <button
-                        key={idx}
-                        type="button"
-                        onClick={() => {
-                          soundEngine.click();
-                          setActiveMistakeIdx(idx);
-                        }}
-                        className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                          activeMistakeIdx === idx
-                            ? 'bg-blue-600 text-white shadow-xs'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {wrongAttempts.map((item, idx) => {
+                  const isActive = selectedWrongIdx === idx;
+                  return (
+                    <button
+                      key={`${item.questionId}_${idx}`}
+                      type="button"
+                      onClick={() => void handleSelectMistake(idx)}
+                      className={`group flex items-start gap-3 rounded-2xl border-2 p-3 sm:p-3.5 text-left transition-all cursor-pointer ${
+                        isActive
+                          ? 'border-blue-500 bg-blue-50/80 dark:bg-blue-950/40 shadow-sm'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 hover:border-blue-400 dark:hover:border-blue-600'
+                      }`}
+                    >
+                      <span
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl font-mono text-xs font-extrabold tabular-nums ${
+                          isActive
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-red-500/15 text-red-600 dark:text-red-400'
                         }`}
                       >
                         #{idx + 1}
-                      </button>
-                    ))}
+                      </span>
+
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <p className="font-display text-xs sm:text-sm font-bold text-slate-900 dark:text-white line-clamp-2 leading-snug">
+                          {item.question}
+                        </p>
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-semibold">
+                          <span className="text-red-600 dark:text-red-400">
+                            ✕ {item.yourAnswer}
+                          </span>
+                          <span className="text-emerald-600 dark:text-emerald-400">
+                            ✓ {item.correctAnswer}
+                          </span>
+                        </div>
+                      </div>
+
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold shrink-0 transition-colors ${
+                          isActive
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 border border-slate-200 dark:border-slate-700 group-hover:border-blue-400'
+                        }`}
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        <span>{t.aiExplainThisBtn}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Active Chalkboard Lesson Pane (Opens when user clicks a wrong question card) */}
+            {selectedWrongIdx !== null && (
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+                {lessonLoading && (
+                  <div className="rounded-2xl border border-slate-800 bg-[#080E1C] p-8 flex flex-col items-center justify-center text-center gap-3">
+                    <Loader2 className="h-8 w-8 animate-spin text-sky-400" />
+                    <p className="text-xs sm:text-sm font-semibold text-slate-300">
+                      {t.aiLoadingBoard}
+                    </p>
                   </div>
                 )}
 
-                {activeMistake && (
-                  <div className="space-y-4">
-                    {/* Written Explanation Card (Yozib tushuntirish) */}
-                    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-4 space-y-3">
-                      <div className="flex items-start justify-between gap-3">
-                        <h3 className="font-display text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
-                          {activeMistake.question}
-                        </h3>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handlePlayVoice(
-                              `mistake_${activeMistakeIdx}`,
-                              `${activeMistake.explanation}. ${activeMistake.ruleTip}`
-                            )
-                          }
-                          disabled={audioLoadingId === `mistake_${activeMistakeIdx}`}
-                          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-bold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-                        >
-                          {audioLoadingId === `mistake_${activeMistakeIdx}` ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Volume2 className="h-3.5 w-3.5" />
-                          )}
-                          <span>
-                            {speakingId === `mistake_${activeMistakeIdx}`
-                              ? t.aiPauseVoice
-                              : t.aiListenMistake}
-                          </span>
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                        <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3 py-2 text-red-800 dark:text-red-200">
-                          <span className="block font-semibold opacity-80">
-                            {t.aiYourAnswerLabel}:
-                          </span>
-                          <span className="font-bold">✕ {activeMistake.yourAnswer}</span>
-                        </div>
-
-                        <div className="rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 px-3 py-2 text-emerald-800 dark:text-emerald-200">
-                          <span className="block font-semibold opacity-80">
-                            {t.aiCorrectAnswerLabel}:
-                          </span>
-                          <span className="font-bold">✓ {activeMistake.correctAnswer}</span>
-                        </div>
-                      </div>
-
-                      <p className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
-                        {activeMistake.explanation}
-                      </p>
-
-                      <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200">
-                        <strong className="font-bold">{t.aiRuleTipLabel}:</strong>{' '}
-                        {activeMistake.ruleTip}
-                      </div>
+                {!lessonLoading && lessonError && (
+                  <div className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 text-sm text-red-800 dark:text-red-200">
+                      <AlertCircle className="h-5 w-5 shrink-0 text-red-600 dark:text-red-400 mt-0.5" />
+                      <span>{lessonError}</span>
                     </div>
-
-                    {/* Visual Drawing Whiteboard (Chizib tushuntirish) */}
-                    <div>
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-slate-600 dark:text-slate-300 mb-2">
-                        <PenTool className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                        <span>{t.aiModeDraw}</span>
-                      </div>
-                      <AiVisualBoard
-                        diagram={activeMistake.diagram}
-                        replayLabel={t.aiReplayDraw}
-                      />
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectMistake(selectedWrongIdx, true)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>{t.aiRetryBtn}</span>
+                    </button>
                   </div>
+                )}
+
+                {!lessonLoading && activeLesson && (
+                  <ErrorBoundary
+                    resetKey={`${selectedWrongIdx}_${activeLesson.boardHeading}`}
+                    retryLabel={t.aiRetryBtn}
+                    onReset={() => void handleSelectMistake(selectedWrongIdx, true)}
+                  >
+                    <AiChalkboardCanvas
+                      lesson={activeLesson}
+                      isSpeaking={speakingId === activeLessonClipId}
+                      isAudioLoading={audioLoadingId === activeLessonClipId}
+                      audioProgress={audioProgress}
+                      audioError={audioError}
+                      labels={{
+                        modeDraw: t.aiModeDraw,
+                        modeWritten: t.aiModeWritten,
+                        playVoice: t.aiPlayVoice,
+                        pauseVoice: t.aiPauseVoice,
+                        replayDraw: t.aiReplayDraw,
+                        stepLabel: t.aiStepLabel,
+                        yourAnswer: t.aiYourAnswerLabel,
+                        correctAnswer: t.aiCorrectAnswerLabel,
+                        ruleTip: t.aiRuleTipLabel,
+                      }}
+                      onToggleVoice={() =>
+                        void handlePlayVoice(activeLessonClipId, activeLesson.spokenScript)
+                      }
+                    />
+                  </ErrorBoundary>
                 )}
               </div>
             )}
-          </>
+          </div>
         )}
 
         {/* Follow-up Chat Messages */}
@@ -550,7 +562,7 @@ export function AiMistakeTutor({
                   {msg.role === 'assistant' && msg.spokenText && (
                     <button
                       type="button"
-                      onClick={() => handlePlayVoice(msg.id, msg.spokenText!)}
+                      onClick={() => void handlePlayVoice(msg.id, msg.spokenText!)}
                       className="inline-flex items-center gap-1.5 text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                     >
                       <Volume2 className="h-3.5 w-3.5" />
@@ -560,7 +572,9 @@ export function AiMistakeTutor({
                     </button>
                   )}
                   {msg.diagram && (
-                    <AiVisualBoard diagram={msg.diagram} replayLabel={t.aiReplayDraw} />
+                    <ErrorBoundary resetKey={msg.id} retryLabel={t.aiRetryBtn}>
+                      <AiVisualBoard diagram={msg.diagram} replayLabel={t.aiReplayDraw} />
+                    </ErrorBoundary>
                   )}
                 </div>
               </div>
@@ -568,7 +582,7 @@ export function AiMistakeTutor({
           </div>
         )}
 
-        {/* Bottom Chat Input Bar (matching reference image_b7f3f804.png) */}
+        {/* Bottom Chat Input Bar */}
         <form
           onSubmit={handleChatSubmit}
           className="flex items-center gap-2 rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-1.5 pl-4 shadow-xs focus-within:border-blue-500 transition-colors"

@@ -231,6 +231,11 @@ export interface TranslationDict {
   aiRightCount: string;
   aiWrongCount: string;
   aiListenMistake: string;
+  aiWrongListTitle: string;
+  aiWrongListHint: string;
+  aiExplainThisBtn: string;
+  aiStepLabel: string;
+  aiLoadingBoard: string;
   // New mini-games labels
   zoomGuessBanner: string;
   zoomClearBtn: string;
@@ -477,6 +482,11 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     aiRightCount: "To'g'ri javoblar",
     aiWrongCount: 'Xato javoblar',
     aiListenMistake: 'Eshitish',
+    aiWrongListTitle: 'Xato qilingan savollar',
+    aiWrongListHint: "Istalgan xato raqam ustiga bosing — AI doskada chizib, gapirib va yozib tushuntiradi.",
+    aiExplainThisBtn: 'AI tushuntirsin',
+    aiStepLabel: 'Qadam',
+    aiLoadingBoard: 'AI doskada chizma va ovozli tushuntirish tayyorlamoqda...',
     zoomGuessBanner: 'BU NIMA?',
     zoomClearBtn: 'Tozalash',
     zoomBackspaceBtn: "O'chirish",
@@ -767,6 +777,11 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     aiRightCount: 'Верно',
     aiWrongCount: 'Ошибки',
     aiListenMistake: 'Озвучить',
+    aiWrongListTitle: 'Ошибочные вопросы',
+    aiWrongListHint: 'Нажмите на любой номер ошибки — AI нарисует на доске, озвучит и напишет разбор.',
+    aiExplainThisBtn: 'Объяснить с AI',
+    aiStepLabel: 'Шаг',
+    aiLoadingBoard: 'AI готовит рисунок на доске и голосовое объяснение...',
     zoomGuessBanner: 'ЧТО ЭТО?',
     zoomClearBtn: 'Очистить',
     zoomBackspaceBtn: 'Стереть',
@@ -1057,6 +1072,11 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     aiRightCount: 'Correct',
     aiWrongCount: 'Wrong',
     aiListenMistake: 'Speak',
+    aiWrongListTitle: 'Questions to Review',
+    aiWrongListHint: 'Tap any wrong question below — AI will draw on the chalkboard, speak, and explain it.',
+    aiExplainThisBtn: 'Explain with AI',
+    aiStepLabel: 'Step',
+    aiLoadingBoard: 'AI is sketching the chalkboard explanation and voice lesson...',
     zoomGuessBanner: 'WHAT IS THIS?',
     zoomClearBtn: 'Clear',
     zoomBackspaceBtn: 'Delete',

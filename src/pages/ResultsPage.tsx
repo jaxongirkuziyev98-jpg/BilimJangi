@@ -81,7 +81,7 @@ export function ResultsPage() {
         </div>
 
         <p className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5 sm:mb-2">
-          {subjectMeta?.emoji} {t.subjects[room.subject].name} · {t.games[room.gameType].name}
+          {subjectMeta?.emoji} {t.subjects[room.subject]?.name ?? room.subject} · {t.games[room.gameType]?.name ?? room.gameType}
         </p>
 
         <h1 className="font-display text-2xl sm:text-4xl font-extrabold text-slate-900 dark:text-white">

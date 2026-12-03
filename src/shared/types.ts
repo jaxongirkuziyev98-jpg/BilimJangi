@@ -393,3 +393,37 @@ export interface AiExplainResponse {
   spokenScript: string;
   mistakes: AiMistakeAnalysis[];
 }
+
+export type ChalkboardStrokeKind = 'line' | 'circle' | 'rect' | 'arrow' | 'curve' | 'label';
+
+export interface ChalkboardStroke {
+  kind: ChalkboardStrokeKind;
+  color?: string;
+  x1: number;
+  y1: number;
+  x2?: number;
+  y2?: number;
+  r?: number;
+  cx?: number;
+  cy?: number;
+  text?: string;
+  dashed?: boolean;
+}
+
+export interface AiChalkboardStep {
+  boardNote?: string;
+  spokenLine: string;
+  strokes: ChalkboardStroke[];
+}
+
+export interface AiQuestionLessonResponse {
+  question: string;
+  yourAnswer: string;
+  correctAnswer: string;
+  boardHeading: string;
+  explanation: string;
+  ruleTip: string;
+  spokenScript: string;
+  steps: AiChalkboardStep[];
+}
+
